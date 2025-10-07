@@ -1,0 +1,882 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Dashboard Admin Pengaduan Siswa</title>
+    <!-- Memuat Tailwind CSS -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <style>
+        /* Custom styling untuk efek menarik dan Dark Mode */
+        :root {
+            --primary-color: #4f46e5;
+            --secondary-color: #7c3aed;
+        }
+
+        .login-card, .dashboard-card {
+            backdrop-filter: blur(10px);
+            background-color: rgba(255, 255, 255, 0.05); /* Latar belakang semi-transparan */
+            border: 1px solid rgba(255, 255, 255, 0.1);
+            transition: all 0.3s ease-in-out;
+        }
+
+        .login-card:hover {
+            box-shadow: 0 20px 40px rgba(0, 0, 0, 0.3);
+            transform: translateY(-5px);
+        }
+
+        input[type="text"]:focus,
+        input[type="password"]:focus,
+        textarea:focus {
+            border-color: var(--primary-color);
+            box-shadow: 0 0 0 3px rgba(79, 70, 229, 0.5);
+            outline: none;
+        }
+
+        /* Gradient untuk tombol utama */
+        .btn-gradient {
+            background-image: linear-gradient(to right, var(--primary-color) 0%, var(--secondary-color) 51%, var(--primary-color) 100%);
+            background-size: 200% auto;
+            transition: 0.5s;
+        }
+
+        .btn-gradient:hover {
+            background-position: right center; /* Efek geser pada hover */
+        }
+
+        /* Styling untuk pesan (pengganti alert) */
+        #message-box {
+            z-index: 1000;
+        }
+
+        /* Styling untuk navigasi aktif */
+        .nav-active {
+            background-color: rgba(79, 70, 229, 0.2);
+            color: #a5b4fc;
+            border-left: 4px solid var(--primary-color);
+        }
+
+        /* Status colors */
+        .status-Baru { @apply bg-red-800 text-red-100; }
+        .status-Dikonfirmasi { @apply bg-yellow-800 text-yellow-100; }
+        .status-Diproses { @apply bg-blue-800 text-blue-100; }
+        .status-Selesai { @apply bg-green-800 text-green-100; }
+        .status-Ditolak { @apply bg-gray-600 text-gray-300; }
+
+    </style>
+    <!-- Firebase SDKs -->
+    <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import { getFirestore, doc, collection, query, onSnapshot, updateDoc, setLogLevel, addDoc, getDocs, deleteDoc, where, getDoc } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+        
+        // --- FIREBASE INITIALIZATION AND GLOBAL SETUP ---
+        setLogLevel('Debug');
+        
+        // Global variables provided by the environment
+        const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+        const firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : { /* mock config */ };
+        const initialAuthToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
+        
+        const app = initializeApp(firebaseConfig);
+        const db = getFirestore(app);
+        const auth = getAuth(app);
+        
+        // State management
+        window.appState = {
+            currentPage: 'login', // State awal: login
+            isAuthReady: false,
+            userId: null,
+            reports: [],
+            students: [],
+            currentReport: null, // Untuk modal detail
+            newReportsCount: 0, // Untuk notifikasi
+            isLoggedIn: false,
+            db: db,
+            auth: auth,
+            appId: appId
+        };
+        
+        // Expose functions globally for HTML calls
+        window.navigate = navigate;
+        window.handleLogin = handleLogin;
+        window.logout = logout;
+        window.showMessage = showMessage;
+        window.closeMessage = closeMessage;
+        window.updateReportStatus = updateReportStatus;
+        window.showReportDetail = showReportDetail;
+        window.closeReportDetail = closeReportDetail;
+        window.addNewStudent = addNewStudent;
+        window.deleteStudent = deleteStudent;
+        window.formatDate = (timestamp) => {
+            if (!timestamp) return 'N/A';
+            const date = timestamp.toDate ? timestamp.toDate() : new Date(timestamp);
+            return date.toLocaleDateString('id-ID', { year: 'numeric', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+        };
+        
+        // --- AUTHENTICATION HANDLER ---
+        onAuthStateChanged(auth, async (user) => {
+            if (user) {
+                window.appState.userId = user.uid;
+                console.log("Firebase user authenticated:", user.uid);
+            } else {
+                window.appState.userId = 'anon-' + crypto.randomUUID();
+                console.log("No authenticated user, using anonymous ID.");
+            }
+            window.appState.isAuthReady = true;
+            renderApp();
+            
+            // Jika sudah terautentikasi (seharusnya selalu true di Canvas), kita langsung muat data.
+            if (window.appState.isLoggedIn) {
+                 setupRealtimeListeners();
+            }
+        });
+
+        // Try to sign in with custom token or anonymously
+        (async () => {
+            try {
+                if (initialAuthToken) {
+                    await signInWithCustomToken(auth, initialAuthToken);
+                } else {
+                    await signInAnonymously(auth);
+                }
+            } catch (error) {
+                console.error("Firebase Auth Error:", error);
+            }
+        })();
+
+        // --- FIREBASE UTILITIES ---
+        
+        /** Menyiapkan listener real-time untuk Laporan dan Data Siswa */
+        function setupRealtimeListeners() {
+            if (!window.appState.isAuthReady || !window.appState.userId) {
+                console.warn("Auth not ready or userId missing for listeners.");
+                return;
+            }
+
+            const reportsPath = `artifacts/${appId}/public/data/reports`;
+            const qReports = query(collection(db, reportsPath));
+
+            // Listener Laporan Pengaduan
+            onSnapshot(qReports, (snapshot) => {
+                const reportsData = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+                
+                // Hitung laporan baru (untuk notifikasi)
+                const newCount = reportsData.filter(r => r.status === 'Baru').length;
+                window.appState.newReportsCount = newCount;
+
+                window.appState.reports = reportsData.sort((a, b) => (b.timestamp?.seconds || 0) - (a.timestamp?.seconds || 0));
+                renderReportsTable();
+                renderDashboardSummary();
+                console.log("Real-time reports updated. New count:", newCount);
+            }, (error) => {
+                console.error("Error fetching reports:", error);
+            });
+
+            // Listener Data Siswa (Dummy collection untuk demo)
+            const studentsPath = `artifacts/${appId}/users/${window.appState.userId}/students`;
+            const qStudents = query(collection(db, studentsPath));
+
+            onSnapshot(qStudents, (snapshot) => {
+                window.appState.students = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+                renderStudentsTable();
+                console.log("Real-time students updated. Count:", window.appState.students.length);
+            }, (error) => {
+                console.error("Error fetching students:", error);
+            });
+        }
+        
+        /** Memperbarui status laporan di Firestore */
+        async function updateReportStatus(reportId, newStatus) {
+            try {
+                const reportRef = doc(db, `artifacts/${appId}/public/data/reports`, reportId);
+                await updateDoc(reportRef, {
+                    status: newStatus,
+                    updatedAt: new Date().toISOString()
+                });
+                showMessage('Sukses!', `Status laporan #${reportId.substring(0, 4)} diubah menjadi ${newStatus}.`, 'success');
+            } catch (error) {
+                console.error("Error updating status:", error);
+                showMessage('Gagal!', `Gagal memperbarui status. Cek konsol.`, 'error');
+            }
+        }
+        
+        /** Menambah data siswa baru */
+        async function addNewStudent(name, nis, classroom) {
+            try {
+                const studentsPath = `artifacts/${appId}/users/${window.appState.userId}/students`;
+                await addDoc(collection(db, studentsPath), {
+                    name,
+                    nis,
+                    classroom,
+                    registeredAt: new Date().toISOString()
+                });
+                showMessage('Sukses!', `Data siswa ${name} berhasil ditambahkan.`, 'success');
+                document.getElementById('add-student-form').reset();
+            } catch (error) {
+                console.error("Error adding student:", error);
+                showMessage('Gagal!', `Gagal menambahkan siswa. Cek konsol.`, 'error');
+            }
+        }
+
+        /** Menghapus data siswa */
+        async function deleteStudent(studentId) {
+             // Konfirmasi kustom (menggantikan window.confirm)
+            const isConfirmed = await customConfirm('Konfirmasi Hapus', 'Apakah Anda yakin ingin menghapus data siswa ini?');
+            if (!isConfirmed) return;
+
+            try {
+                const studentsPath = `artifacts/${appId}/users/${window.appState.userId}/students/${studentId}`;
+                await deleteDoc(doc(db, studentsPath));
+                showMessage('Sukses!', `Data siswa berhasil dihapus.`, 'success');
+            } catch (error) {
+                console.error("Error deleting student:", error);
+                showMessage('Gagal!', `Gagal menghapus siswa. Cek konsol.`, 'error');
+            }
+        }
+        
+        // --- UI RENDERING & LOGIC ---
+        
+        /** Fungsi utama untuk merender tampilan berdasarkan state */
+        function renderApp() {
+            const container = document.getElementById('app-container');
+            if (!container || !window.appState.isAuthReady) return;
+
+            // Tampilkan login jika belum login
+            if (!window.appState.isLoggedIn) {
+                container.innerHTML = renderLoginPage();
+                return;
+            }
+
+            // Tampilkan dashboard jika sudah login
+            container.innerHTML = renderDashboardPage();
+            
+            // Render konten spesifik
+            const contentArea = document.getElementById('dashboard-content-area');
+            if (contentArea) {
+                switch (window.appState.currentPage) {
+                    case 'dashboard':
+                        contentArea.innerHTML = renderDashboardSummary();
+                        break;
+                    case 'reports':
+                        contentArea.innerHTML = renderReportsPage();
+                        renderReportsTable();
+                        break;
+                    case 'students':
+                        contentArea.innerHTML = renderStudentsPage();
+                        renderStudentsTable();
+                        break;
+                    case 'history':
+                        contentArea.innerHTML = renderHistoryPage();
+                        break;
+                    default:
+                        contentArea.innerHTML = renderDashboardSummary();
+                }
+            }
+        }
+
+        /** Render tampilan login */
+        function renderLoginPage() {
+            return `
+                <div id="login-container" class="login-card w-full max-w-md p-8 rounded-xl shadow-2xl">
+                    <div class="text-center mb-8">
+                        <svg xmlns="http://www.w3.org/2000/svg" class="h-12 w-12 mx-auto text-indigo-400" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 12l2 2 4-4m5.618-4.27a11.956 11.956 0 01-7.009-1.928C9.526 2.457 7.039 1.156 4.7 1.092c-1.98.058-3.76.8-5 2.16-1.5 1.5-1.93 3.51-1.93 5.43v6.79c0 1.92.43 3.93 1.93 5.43 1.24 1.36 3.02 2.102 5 2.16.037.001.074.001.112.001h14.19c2.76 0 5-2.24 5-5V7.83c0-1.7-.84-3.32-2.31-4.32z" />
+                        </svg>
+                        <h1 class="text-3xl font-extrabold text-white mt-4 tracking-tight">Portal Admin Pengaduan</h1>
+                        <p class="text-gray-400 mt-2">Masuk untuk mengelola laporan siswa</p>
+                    </div>
+
+                    <form onsubmit="window.handleLogin(event)">
+                        <div class="mb-5">
+                            <label for="username" class="block text-sm font-medium text-gray-300 mb-2">Nama Pengguna (Admin)</label>
+                            <input type="text" id="username" name="username" value="admin_sekolah" placeholder="Masukkan username admin" required
+                                class="w-full px-4 py-3 bg-gray-800 border border-gray-700 rounded-lg text-white placeholder-gray-500 focus:ring-indigo-500 focus:border-indigo-500">
+                        </div>
+
+                        <div class="mb-6">
+                            <label for="password" class="block text-sm font-medium text-gray-300 mb-2">Kata Sandi</label>
+                            <input type="password" id="password" name="password" value="super_rahasia_123" placeholder="Masukkan kata sandi" required
+                                class="w-full px-4 py-3 bg-gray-800 border border-gray-700 rounded-lg text-white placeholder-gray-500 focus:ring-indigo-500 focus:border-indigo-500">
+                        </div>
+
+                        <button type="submit"
+                            class="btn-gradient w-full text-white font-bold py-3 rounded-lg shadow-lg hover:shadow-indigo-500/50 uppercase tracking-wider">
+                            Masuk
+                        </button>
+                    </form>
+                </div>
+            `;
+        }
+
+        /** Render tampilan dashboard utama (kerangka) */
+        function renderDashboardPage() {
+            const newCount = window.appState.newReportsCount;
+            return `
+                <div class="dashboard-card w-full h-full flex rounded-xl shadow-2xl overflow-hidden min-h-[90vh]">
+                    <!-- Sidebar Navigasi -->
+                    <aside class="w-64 bg-gray-800 p-6 flex flex-col justify-between">
+                        <div>
+                            <h2 class="text-2xl font-extrabold text-white mb-8 border-b border-indigo-700 pb-3">Admin Panel</h2>
+                            <nav>
+                                ${renderNavLink('dashboard', 'Dashboard', 'M10 2a8 8 0 100 16 8 8 0 000-16z')}
+                                ${renderNavLink('reports', 'Pengelolaan Laporan', 'M9 5H7a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2V7a2 2 0 00-2-2h-2M9 5a2 2 0 002 2h2a2 2 0 002-2M9 5a2 2 0 012-2h2a2 2 0 012 2m-3 7h-2M9 15h2')}
+                                ${renderNavLink('students', 'Manajemen Siswa', 'M16 7a4 4 0 11-8 0 4 4 0 018 0zM12 14c-4.418 0-7.854 1.25-9.75 3.5v2h19.5v-2c-1.896-2.25-5.332-3.5-9.75-3.5z')}
+                                ${renderNavLink('history', 'Rekap & Riwayat', 'M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z')}
+                            </nav>
+                        </div>
+                        <button onclick="window.logout()" class="text-red-400 hover:text-red-500 flex items-center p-3 rounded-lg transition duration-150">
+                            <svg xmlns="http://www.w3.org/2000/svg" class="h-5 w-5 mr-2" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M17 16l4-4m0 0l-4-4m4 4H7m6 4v1a3 3 0 01-3 3H6a3 3 0 01-3-3V7a3 3 0 013-3h4a3 3 0 013 3v1" /></svg>
+                            Keluar
+                        </button>
+                    </aside>
+                    
+                    <!-- Konten Utama -->
+                    <main class="flex-1 p-8 bg-gray-900 overflow-y-auto">
+                        <header class="mb-8 flex justify-between items-center pb-4 border-b border-gray-700">
+                            <h1 class="text-3xl font-bold text-white">${getPageTitle(window.appState.currentPage)}</h1>
+                            <div class="flex items-center space-x-4">
+                                <!-- Notifikasi Otomatis -->
+                                <div class="relative p-2 rounded-full bg-gray-800 cursor-pointer hover:bg-gray-700 transition duration-150">
+                                    <svg xmlns="http://www.w3.org/2000/svg" class="h-6 w-6 text-indigo-400" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 17h5l-1.405-1.405A2.032 2.032 0 0118 14.158V11a6.002 6.002 0 00-4-5.659V5a2 2 0 10-4 0v.341C7.67 6.165 6 8.388 6 11v3.159c0 .538-.214 1.055-.595 1.436L4 17h5m6 0v1a3 3 0 11-6 0v-1m6 0H9" /></svg>
+                                    ${newCount > 0 ? `<span class="absolute top-0 right-0 inline-flex items-center justify-center px-2 py-1 text-xs font-bold leading-none text-red-100 transform translate-x-1/2 -translate-y-1/2 bg-red-600 rounded-full">${newCount}</span>` : ''}
+                                </div>
+                                <span class="text-gray-300">Admin: #${window.appState.userId.substring(0, 8)}...</span>
+                            </div>
+                        </header>
+                        
+                        <!-- Area Konten Dinamis -->
+                        <div id="dashboard-content-area">
+                            <!-- Konten akan dimuat di sini oleh fungsi renderApp -->
+                        </div>
+                    </main>
+                </div>
+            `;
+        }
+
+        /** Helper untuk merender link navigasi */
+        function renderNavLink(page, title, iconPath) {
+            const isActive = window.appState.currentPage === page;
+            const activeClass = isActive ? 'nav-active' : 'text-gray-300 hover:bg-gray-700';
+            const iconContent = iconPath ? `<svg xmlns="http://www.w3.org/2000/svg" class="h-5 w-5 mr-3" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="${iconPath}" /></svg>` : '';
+            
+            return `
+                <a href="#" onclick="window.navigate('${page}')" 
+                   class="flex items-center p-3 rounded-lg transition duration-150 mb-2 ${activeClass}">
+                    ${iconContent}
+                    ${title}
+                    ${page === 'reports' && window.appState.newReportsCount > 0 ? `<span class="ml-auto inline-flex items-center justify-center px-2 py-1 text-xs font-bold leading-none text-red-100 bg-red-600 rounded-full">${window.appState.newReportsCount}</span>` : ''}
+                </a>
+            `;
+        }
+
+        /** Helper untuk mendapatkan judul halaman */
+        function getPageTitle(page) {
+            switch(page) {
+                case 'dashboard': return 'Ringkasan Dashboard';
+                case 'reports': return 'Pengelolaan Laporan Pengaduan';
+                case 'students': return 'Manajemen Data Siswa';
+                case 'history': return 'Rekap & Riwayat Laporan';
+                default: return 'Selamat Datang Admin';
+            }
+        }
+
+        /** Render halaman Ringkasan Dashboard */
+        function renderDashboardSummary() {
+            const reports = window.appState.reports;
+            const total = reports.length;
+            const baru = reports.filter(r => r.status === 'Baru').length;
+            const diproses = reports.filter(r => r.status === 'Diproses' || r.status === 'Dikonfirmasi').length;
+            const selesai = reports.filter(r => r.status === 'Selesai').length;
+
+            const content = `
+                <h2 class="text-2xl font-semibold text-indigo-400 mb-6">Status Laporan Saat Ini</h2>
+                <div class="grid grid-cols-1 md:grid-cols-4 gap-6 mb-8">
+                    ${renderStatCard('Total Laporan', total, 'M19 11H5m14 0a2 2 0 012 2v6a2 2 0 01-2 2H5a2 2 0 01-2-2v-6a2 2 0 012-2m14 0V9a2 2 0 00-2-2M5 11V9a2 2 0 012-2h2m-4 4v2m4-2v2m4-2v2m4-2v2')}
+                    ${renderStatCard('Laporan Baru', baru, 'M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.38 16c-.77 1.333.192 3 1.732 3z', 'bg-red-600')}
+                    ${renderStatCard('Sedang Diproses', diproses, 'M8 11V7a4 4 0 118 0v4m-6 4h2m-2 4h2M7 19h10a2 2 0 002-2v-7a2 2 0 00-2-2H7a2 2 0 00-2 2v7a2 2 0 002 2z', 'bg-yellow-600')}
+                    ${renderStatCard('Telah Selesai', selesai, 'M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z', 'bg-green-600')}
+                </div>
+                
+                <h2 class="text-2xl font-semibold text-white mb-4">5 Laporan Terbaru</h2>
+                ${renderTop5Reports()}
+
+            `;
+            return content;
+        }
+
+        /** Helper untuk rendering kartu statistik */
+        function renderStatCard(title, value, iconPath, bgColor = 'bg-indigo-600') {
+            return `
+                <div class="dashboard-card p-5 rounded-xl shadow-lg flex items-center space-x-4 ${bgColor} bg-opacity-30">
+                    <div class="p-3 rounded-full ${bgColor}">
+                        <svg xmlns="http://www.w3.org/2000/svg" class="h-6 w-6 text-white" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="${iconPath}" /></svg>
+                    </div>
+                    <div>
+                        <p class="text-sm font-medium text-gray-300">${title}</p>
+                        <p class="text-3xl font-bold text-white">${value}</p>
+                    </div>
+                </div>
+            `;
+        }
+
+        /** Render top 5 laporan */
+        function renderTop5Reports() {
+            const reports = window.appState.reports.slice(0, 5);
+            if (reports.length === 0) {
+                return '<p class="text-gray-400">Belum ada laporan pengaduan masuk.</p>';
+            }
+
+            return `
+                <div class="overflow-x-auto rounded-lg">
+                    <table class="min-w-full divide-y divide-gray-700 bg-gray-800">
+                        <thead class="bg-gray-700">
+                            <tr>
+                                <th class="px-6 py-3 text-left text-xs font-medium text-gray-300 uppercase tracking-wider">ID Laporan</th>
+                                <th class="px-6 py-3 text-left text-xs font-medium text-gray-300 uppercase tracking-wider">Judul</th>
+                                <th class="px-6 py-3 text-left text-xs font-medium text-gray-300 uppercase tracking-wider">Waktu</th>
+                                <th class="px-6 py-3 text-left text-xs font-medium text-gray-300 uppercase tracking-wider">Status</th>
+                            </tr>
+                        </thead>
+                        <tbody class="divide-y divide-gray-700">
+                            ${reports.map(r => `
+                                <tr class="hover:bg-gray-700 cursor-pointer" onclick="window.showReportDetail('${r.id}')">
+                                    <td class="px-6 py-4 whitespace-nowrap text-sm text-gray-400">#${r.id.substring(0, 6)}</td>
+                                    <td class="px-6 py-4 whitespace-nowrap text-sm font-medium text-white">${r.reportTitle}</td>
+                                    <td class="px-6 py-4 whitespace-nowrap text-sm text-gray-400">${window.formatDate(r.timestamp)}</td>
+                                    <td class="px-6 py-4 whitespace-nowrap">
+                                        <span class="px-3 py-1 inline-flex text-xs leading-5 font-semibold rounded-full status-${r.status.replace(/\s/g, '')}">
+                                            ${r.status}
+                                        </span>
+                                    </td>
+                                </tr>
+                            `).join('')}
+                        </tbody>
+                    </table>
+                </div>
+            `;
+        }
+
+        /** Render halaman Pengelolaan Laporan */
+        function renderReportsPage() {
+            return `
+                <div class="p-4 dashboard-card rounded-xl">
+                    <p class="text-gray-400 mb-6">Kelola dan lacak semua laporan pengaduan siswa secara real-time. Status *Baru* akan memicu notifikasi.</p>
+                    <div id="reports-table-area">
+                        <!-- Tabel akan dirender oleh renderReportsTable() -->
+                        <div class="text-center py-12 text-gray-500">Memuat laporan...</div>
+                    </div>
+                </div>
+            `;
+        }
+
+        /** Render tabel laporan (diaktifkan oleh onSnapshot) */
+        function renderReportsTable() {
+            const reports = window.appState.reports;
+            const tableArea = document.getElementById('reports-table-area');
+            if (!tableArea) return;
+
+            if (reports.length === 0) {
+                tableArea.innerHTML = '<div class="text-center py-12 text-gray-500">Tidak ada laporan pengaduan saat ini.</div>';
+                return;
+            }
+
+            tableArea.innerHTML = `
+                <div class="overflow-x-auto rounded-lg shadow-lg">
+                    <table class="min-w-full divide-y divide-gray-700 bg-gray-800">
+                        <thead class="bg-gray-700">
+                            <tr>
+                                <th class="px-6 py-3 text-left text-xs font-medium text-gray-300 uppercase tracking-wider">ID</th>
+                                <th class="px-6 py-3 text-left text-xs font-medium text-gray-300 uppercase tracking-wider">Judul Laporan</th>
+                                <th class="px-6 py-3 text-left text-xs font-medium text-gray-300 uppercase tracking-wider">Pelapor</th>
+                                <th class="px-6 py-3 text-left text-xs font-medium text-gray-300 uppercase tracking-wider">Waktu</th>
+                                <th class="px-6 py-3 text-left text-xs font-medium text-gray-300 uppercase tracking-wider">Status</th>
+                                <th class="px-6 py-3 text-left text-xs font-medium text-gray-300 uppercase tracking-wider">Aksi</th>
+                            </tr>
+                        </thead>
+                        <tbody class="divide-y divide-gray-700">
+                            ${reports.map(r => `
+                                <tr class="hover:bg-gray-700 transition duration-150">
+                                    <td class="px-6 py-4 whitespace-nowrap text-sm text-gray-400 cursor-pointer" onclick="window.showReportDetail('${r.id}')">#${r.id.substring(0, 6)}</td>
+                                    <td class="px-6 py-4 whitespace-nowrap text-sm font-medium text-white">${r.reportTitle}</td>
+                                    <td class="px-6 py-4 whitespace-nowrap text-sm text-gray-400">${r.reporterName}</td>
+                                    <td class="px-6 py-4 whitespace-nowrap text-sm text-gray-400">${window.formatDate(r.timestamp)}</td>
+                                    <td class="px-6 py-4 whitespace-nowrap">
+                                        <span class="px-3 py-1 inline-flex text-xs leading-5 font-semibold rounded-full status-${r.status.replace(/\s/g, '')}">
+                                            ${r.status}
+                                        </span>
+                                    </td>
+                                    <td class="px-6 py-4 whitespace-nowrap text-sm font-medium">
+                                        <button onclick="window.showReportDetail('${r.id}')" class="text-indigo-400 hover:text-indigo-300 mr-2">Lihat</button>
+                                        <div class="relative inline-block text-left group">
+                                            <button class="text-gray-400 hover:text-gray-300">Ubah Status</button>
+                                            <div class="absolute right-0 w-40 mt-2 origin-top-right bg-gray-700 border border-gray-600 divide-y divide-gray-600 rounded-md shadow-lg opacity-0 invisible group-hover:opacity-100 group-hover:visible transition duration-200 z-10">
+                                                <button onclick="window.updateReportStatus('${r.id}', 'Dikonfirmasi')" class="block px-4 py-2 text-sm text-yellow-300 hover:bg-gray-600 w-full text-left">Konfirmasi</button>
+                                                <button onclick="window.updateReportStatus('${r.id}', 'Diproses')" class="block px-4 py-2 text-sm text-blue-300 hover:bg-gray-600 w-full text-left">Proses</button>
+                                                <button onclick="window.updateReportStatus('${r.id}', 'Selesai')" class="block px-4 py-2 text-sm text-green-300 hover:bg-gray-600 w-full text-left">Selesai</button>
+                                                <button onclick="window.updateReportStatus('${r.id}', 'Ditolak')" class="block px-4 py-2 text-sm text-red-300 hover:bg-gray-600 w-full text-left">Tolak</button>
+                                            </div>
+                                        </div>
+                                    </td>
+                                </tr>
+                            `).join('')}
+                        </tbody>
+                    </table>
+                </div>
+            `;
+        }
+
+        /** Render halaman Data Siswa */
+        function renderStudentsPage() {
+            return `
+                <div class="grid grid-cols-1 lg:grid-cols-3 gap-8">
+                    <!-- Form Tambah Siswa -->
+                    <div class="lg:col-span-1 dashboard-card p-6 rounded-xl h-fit">
+                        <h3 class="text-xl font-semibold text-white mb-4 border-b border-gray-700 pb-2">Tambah Data Siswa Baru</h3>
+                        <form id="add-student-form" onsubmit="event.preventDefault(); window.addNewStudent(this.studentName.value, this.studentNis.value, this.studentClass.value);">
+                            <div class="mb-4">
+                                <label for="studentName" class="block text-sm font-medium text-gray-300 mb-1">Nama Lengkap</label>
+                                <input type="text" id="studentName" name="studentName" required class="w-full px-3 py-2 bg-gray-800 border border-gray-700 rounded-lg text-white">
+                            </div>
+                            <div class="mb-4">
+                                <label for="studentNis" class="block text-sm font-medium text-gray-300 mb-1">NIS / ID Siswa</label>
+                                <input type="text" id="studentNis" name="studentNis" required class="w-full px-3 py-2 bg-gray-800 border border-gray-700 rounded-lg text-white">
+                            </div>
+                            <div class="mb-6">
+                                <label for="studentClass" class="block text-sm font-medium text-gray-300 mb-1">Kelas</label>
+                                <input type="text" id="studentClass" name="studentClass" required class="w-full px-3 py-2 bg-gray-800 border border-gray-700 rounded-lg text-white">
+                            </div>
+                            <button type="submit" class="w-full bg-green-600 hover:bg-green-700 text-white font-semibold py-2 rounded-lg transition duration-150">
+                                Simpan Data Siswa
+                            </button>
+                        </form>
+                    </div>
+
+                    <!-- Tabel Data Siswa -->
+                    <div class="lg:col-span-2 dashboard-card p-6 rounded-xl">
+                        <h3 class="text-xl font-semibold text-white mb-4 border-b border-gray-700 pb-2">Daftar Siswa Terdaftar (${window.appState.students.length} Orang)</h3>
+                        <div id="students-table-area">
+                             <!-- Tabel akan dirender oleh renderStudentsTable() -->
+                             <div class="text-center py-12 text-gray-500">Memuat data siswa...</div>
+                        </div>
+                    </div>
+                </div>
+            `;
+        }
+
+        /** Render tabel siswa (diaktifkan oleh onSnapshot) */
+        function renderStudentsTable() {
+            const students = window.appState.students;
+            const tableArea = document.getElementById('students-table-area');
+            if (!tableArea) return;
+
+            if (students.length === 0) {
+                tableArea.innerHTML = '<div class="text-center py-12 text-gray-500">Tidak ada data siswa terdaftar.</div>';
+                return;
+            }
+
+            tableArea.innerHTML = `
+                <div class="overflow-x-auto rounded-lg shadow-lg">
+                    <table class="min-w-full divide-y divide-gray-700 bg-gray-800">
+                        <thead class="bg-gray-700">
+                            <tr>
+                                <th class="px-6 py-3 text-left text-xs font-medium text-gray-300 uppercase tracking-wider">Nama</th>
+                                <th class="px-6 py-3 text-left text-xs font-medium text-gray-300 uppercase tracking-wider">NIS</th>
+                                <th class="px-6 py-3 text-left text-xs font-medium text-gray-300 uppercase tracking-wider">Kelas</th>
+                                <th class="px-6 py-3 text-left text-xs font-medium text-gray-300 uppercase tracking-wider">Aksi</th>
+                            </tr>
+                        </thead>
+                        <tbody class="divide-y divide-gray-700">
+                            ${students.map(s => `
+                                <tr class="hover:bg-gray-700 transition duration-150">
+                                    <td class="px-6 py-4 whitespace-nowrap text-sm font-medium text-white">${s.name}</td>
+                                    <td class="px-6 py-4 whitespace-nowrap text-sm text-gray-400">${s.nis}</td>
+                                    <td class="px-6 py-4 whitespace-nowrap text-sm text-gray-400">${s.classroom}</td>
+                                    <td class="px-6 py-4 whitespace-nowrap text-sm font-medium">
+                                        <button onclick="window.deleteStudent('${s.id}')" class="text-red-500 hover:text-red-400">Hapus</button>
+                                    </td>
+                                </tr>
+                            `).join('')}
+                        </tbody>
+                    </table>
+                </div>
+            `;
+        }
+
+        /** Render halaman Riwayat dan Rekap */
+        function renderHistoryPage() {
+            const reports = window.appState.reports;
+            const historyReports = reports.filter(r => r.status === 'Selesai' || r.status === 'Ditolak');
+
+            const statusCounts = reports.reduce((acc, report) => {
+                acc[report.status] = (acc[report.status] || 0) + 1;
+                return acc;
+            }, {});
+
+            const rekapList = Object.entries(statusCounts).map(([status, count]) => `
+                <li class="flex justify-between items-center py-2 border-b border-gray-700 last:border-b-0">
+                    <span class="text-gray-300">${status}</span>
+                    <span class="px-3 py-1 inline-flex text-sm leading-5 font-semibold rounded-full status-${status.replace(/\s/g, '')}">${count} Laporan</span>
+                </li>
+            `).join('');
+
+            return `
+                <div class="grid grid-cols-1 lg:grid-cols-3 gap-8">
+                    <!-- Rekapitulasi Status -->
+                    <div class="lg:col-span-1 dashboard-card p-6 rounded-xl">
+                        <h3 class="text-xl font-semibold text-indigo-400 mb-4 border-b border-gray-700 pb-2">Rekapitulasi Status Total</h3>
+                        <ul class="divide-y divide-gray-700">
+                            ${rekapList || '<p class="text-gray-400">Tidak ada data untuk rekapitulasi.</p>'}
+                        </ul>
+                    </div>
+                    
+                    <!-- Riwayat Laporan (Selesai/Ditolak) -->
+                    <div class="lg:col-span-2 dashboard-card p-6 rounded-xl">
+                        <h3 class="text-xl font-semibold text-white mb-4 border-b border-gray-700 pb-2">Riwayat Laporan (Selesai & Ditolak)</h3>
+                        <div class="overflow-x-auto rounded-lg">
+                            <table class="min-w-full divide-y divide-gray-700 bg-gray-800">
+                                <thead class="bg-gray-700">
+                                    <tr>
+                                        <th class="px-6 py-3 text-left text-xs font-medium text-gray-300 uppercase tracking-wider">Judul</th>
+                                        <th class="px-6 py-3 text-left text-xs font-medium text-gray-300 uppercase tracking-wider">Status Akhir</th>
+                                        <th class="px-6 py-3 text-left text-xs font-medium text-gray-300 uppercase tracking-wider">Diselesaikan</th>
+                                    </tr>
+                                </thead>
+                                <tbody class="divide-y divide-gray-700">
+                                    ${historyReports.length > 0 ? historyReports.map(r => `
+                                        <tr class="hover:bg-gray-700 cursor-pointer" onclick="window.showReportDetail('${r.id}')">
+                                            <td class="px-6 py-4 whitespace-nowrap text-sm font-medium text-white">${r.reportTitle}</td>
+                                            <td class="px-6 py-4 whitespace-nowrap">
+                                                <span class="px-3 py-1 inline-flex text-xs leading-5 font-semibold rounded-full status-${r.status.replace(/\s/g, '')}">
+                                                    ${r.status}
+                                                </span>
+                                            </td>
+                                            <td class="px-6 py-4 whitespace-nowrap text-sm text-gray-400">${r.updatedAt ? new Date(r.updatedAt).toLocaleDateString('id-ID') : 'N/A'}</td>
+                                        </tr>
+                                    `).join('') : `<tr><td colspan="3" class="px-6 py-4 text-center text-gray-400">Belum ada laporan yang diarsipkan.</td></tr>`}
+                                </tbody>
+                            </table>
+                        </div>
+                    </div>
+                </div>
+            `;
+        }
+
+        // --- GENERAL LOGIC ---
+
+        /** Mengubah halaman/state aplikasi */
+        function navigate(page) {
+            window.appState.currentPage = page;
+            renderApp();
+        }
+
+        /** Simulasi Login */
+        function handleLogin(event) {
+            event.preventDefault(); 
+            
+            const username = document.getElementById('username').value.trim();
+            const password = document.getElementById('password').value;
+            
+            const ADMIN_USERNAME = "admin_sekolah";
+            const ADMIN_PASSWORD = "super_rahasia_123";
+
+            if (username === ADMIN_USERNAME && password === ADMIN_PASSWORD) {
+                window.appState.isLoggedIn = true;
+                setupRealtimeListeners(); // Mulai dengarkan data setelah login
+                showMessage("Login Berhasil!", "Selamat datang, Admin! Dashboard dimuat.", "success");
+                setTimeout(() => {
+                    closeMessage();
+                    window.appState.currentPage = 'dashboard';
+                    renderApp();
+                }, 1000);
+            } else {
+                showMessage("Login Gagal!", "Nama pengguna atau kata sandi salah.", "error");
+            }
+        }
+        
+        /** Logout */
+        function logout() {
+            window.appState.isLoggedIn = false;
+            window.appState.currentPage = 'login';
+            // Di aplikasi nyata, Anda akan: auth.signOut();
+            renderApp();
+        }
+
+        // --- MESSAGE & MODAL UTILITIES ---
+
+        const messageBox = document.getElementById('message-box');
+        const messageTitle = document.getElementById('message-title');
+        const messageText = document.getElementById('message-text');
+
+        function showMessage(title, text, type) {
+            messageTitle.textContent = title;
+            messageText.textContent = text;
+            
+            messageTitle.className = 'text-xl font-bold mb-3 ' + (type === 'success' ? 'text-green-400' : 'text-red-400');
+
+            messageBox.classList.remove('hidden');
+            messageBox.classList.add('flex');
+            
+            // Auto close success messages
+            if (type === 'success') {
+                setTimeout(closeMessage, 3000);
+            }
+        }
+
+        function closeMessage() {
+            messageBox.classList.remove('flex');
+            messageBox.classList.add('hidden');
+        }
+
+        // Detail Laporan Modal
+        const detailModal = document.getElementById('report-detail-modal');
+
+        function showReportDetail(reportId) {
+            const report = window.appState.reports.find(r => r.id === reportId);
+            if (!report) {
+                showMessage('Error', 'Laporan tidak ditemukan.', 'error');
+                return;
+            }
+            window.appState.currentReport = report;
+            document.getElementById('detail-id').textContent = `#${report.id.substring(0, 8)}`;
+            document.getElementById('detail-title').textContent = report.reportTitle;
+            document.getElementById('detail-reporter').textContent = report.reporterName;
+            document.getElementById('detail-timestamp').textContent = window.formatDate(report.timestamp);
+            document.getElementById('detail-description').textContent = report.description;
+            
+            const statusSpan = document.getElementById('detail-status');
+            statusSpan.textContent = report.status;
+            statusSpan.className = `px-3 py-1 inline-flex text-sm leading-5 font-semibold rounded-full status-${report.status.replace(/\s/g, '')}`;
+
+            // Set up action buttons
+            const actionsDiv = document.getElementById('detail-actions');
+            actionsDiv.innerHTML = `
+                <button onclick="window.updateReportStatus('${report.id}', 'Dikonfirmasi'); window.closeReportDetail()" class="bg-yellow-600 hover:bg-yellow-700 text-white font-semibold py-2 px-4 rounded-lg mr-2 transition duration-150">Konfirmasi</button>
+                <button onclick="window.updateReportStatus('${report.id}', 'Diproses'); window.closeReportDetail()" class="bg-blue-600 hover:bg-blue-700 text-white font-semibold py-2 px-4 rounded-lg mr-2 transition duration-150">Proses</button>
+                <button onclick="window.updateReportStatus('${report.id}', 'Selesai'); window.closeReportDetail()" class="bg-green-600 hover:bg-green-700 text-white font-semibold py-2 px-4 rounded-lg mr-2 transition duration-150">Selesaikan</button>
+                <button onclick="window.updateReportStatus('${report.id}', 'Ditolak'); window.closeReportDetail()" class="bg-red-600 hover:bg-red-700 text-white font-semibold py-2 px-4 rounded-lg transition duration-150">Tolak</button>
+            `;
+
+            detailModal.classList.remove('hidden');
+            detailModal.classList.add('flex');
+        }
+
+        function closeReportDetail() {
+            detailModal.classList.remove('flex');
+            detailModal.classList.add('hidden');
+        }
+
+        // Custom Confirm Modal (for delete actions)
+        let confirmResolver;
+        const confirmModal = document.getElementById('custom-confirm-modal');
+        const confirmTitle = document.getElementById('confirm-title');
+        const confirmText = document.getElementById('confirm-text');
+        
+        function customConfirm(title, text) {
+            return new Promise(resolve => {
+                confirmResolver = resolve;
+                confirmTitle.textContent = title;
+                confirmText.textContent = text;
+                confirmModal.classList.remove('hidden');
+                confirmModal.classList.add('flex');
+            });
+        }
+
+        function resolveConfirm(result) {
+            confirmModal.classList.remove('flex');
+            confirmModal.classList.add('hidden');
+            if (confirmResolver) {
+                confirmResolver(result);
+            }
+        }
+
+        // Mulai aplikasi saat window selesai dimuat
+        window.onload = function() {
+            renderApp();
+            // Panggil renderApp() lagi jika auth selesai setelah window.onload
+            if (window.appState.isAuthReady && window.appState.isLoggedIn) {
+                setupRealtimeListeners();
+            }
+        };
+
+    </script>
+</head>
+<body class="bg-gray-900 text-gray-100 min-h-screen flex items-center justify-center p-4 md:p-8">
+
+    <!-- Kontainer Aplikasi Utama (Menggantikan Login) -->
+    <div id="app-container" class="w-full h-full">
+        <!-- Konten akan diisi oleh JavaScript (Login atau Dashboard) -->
+    </div>
+
+    <!-- Kotak Pesan Kustom (Global) -->
+    <div id="message-box" class="fixed top-0 left-0 w-full h-full hidden items-center justify-center bg-black bg-opacity-70">
+        <div class="bg-gray-800 p-6 rounded-lg shadow-xl max-w-sm w-full transform transition-all scale-100 border border-gray-700">
+            <h3 id="message-title" class="text-xl font-bold mb-3 text-white"></h3>
+            <p id="message-text" class="text-gray-300 mb-4"></p>
+            <button onclick="closeMessage()" class="w-full bg-indigo-600 hover:bg-indigo-700 text-white font-semibold py-2 rounded-lg transition duration-150">
+                Tutup
+            </button>
+        </div>
+    </div>
+    
+    <!-- Modal Detail Laporan (Pengelolaan Laporan) -->
+    <div id="report-detail-modal" class="fixed top-0 left-0 w-full h-full hidden items-center justify-center bg-black bg-opacity-70 z-50">
+        <div class="bg-gray-800 p-8 rounded-xl shadow-2xl max-w-2xl w-full border border-indigo-500/50">
+            <h2 class="text-2xl font-bold text-white mb-4 border-b border-gray-700 pb-2">Detail Laporan <span id="detail-id" class="text-indigo-400">#...</span></h2>
+            
+            <div class="space-y-4">
+                <div class="p-4 bg-gray-700 rounded-lg">
+                    <p class="text-sm font-medium text-gray-400">Judul Pengaduan:</p>
+                    <p id="detail-title" class="text-xl font-semibold text-white"></p>
+                </div>
+                <div class="grid grid-cols-2 gap-4">
+                    <div class="p-4 bg-gray-700 rounded-lg">
+                        <p class="text-sm font-medium text-gray-400">Pelapor:</p>
+                        <p id="detail-reporter" class="text-white"></p>
+                    </div>
+                    <div class="p-4 bg-gray-700 rounded-lg">
+                        <p class="text-sm font-medium text-gray-400">Waktu Laporan:</p>
+                        <p id="detail-timestamp" class="text-white"></p>
+                    </div>
+                </div>
+                <div class="p-4 bg-gray-700 rounded-lg">
+                    <p class="text-sm font-medium text-gray-400">Status Saat Ini:</p>
+                    <span id="detail-status" class="px-3 py-1 inline-flex text-sm leading-5 font-semibold rounded-full"></span>
+                </div>
+                <div class="p-4 bg-gray-700 rounded-lg">
+                    <p class="text-sm font-medium text-gray-400 mb-2">Deskripsi Laporan:</p>
+                    <p id="detail-description" class="text-gray-200 whitespace-pre-wrap"></p>
+                </div>
+            </div>
+
+            <div class="mt-6 pt-4 border-t border-gray-700">
+                <h3 class="text-lg font-semibold text-indigo-400 mb-3">Tindakan Cepat (Ubah Status)</h3>
+                <div id="detail-actions" class="flex flex-wrap gap-2">
+                    <!-- Tombol Aksi akan dimuat di sini -->
+                </div>
+            </div>
+
+            <button onclick="closeReportDetail()" class="mt-6 w-full bg-gray-600 hover:bg-gray-700 text-white font-semibold py-2 rounded-lg transition duration-150">
+                Tutup Detail
+            </button>
+        </div>
+    </div>
+    
+    <!-- Custom Confirm Modal (Pengganti window.confirm) -->
+    <div id="custom-confirm-modal" class="fixed top-0 left-0 w-full h-full hidden items-center justify-center bg-black bg-opacity-70 z-50">
+        <div class="bg-gray-800 p-6 rounded-lg shadow-xl max-w-sm w-full transform transition-all scale-100 border border-red-500/50">
+            <h3 id="confirm-title" class="text-xl font-bold mb-3 text-red-400">Konfirmasi</h3>
+            <p id="confirm-text" class="text-gray-300 mb-6"></p>
+            <div class="flex justify-end space-x-3">
+                <button onclick="resolveConfirm(false)" class="bg-gray-600 hover:bg-gray-700 text-white font-semibold py-2 px-4 rounded-lg transition duration-150">
+                    Batal
+                </button>
+                <button onclick="resolveConfirm(true)" class="bg-red-600 hover:bg-red-700 text-white font-semibold py-2 px-4 rounded-lg transition duration-150">
+                    Ya, Lanjutkan
+                </button>
+            </div>
+        </div>
+    </div>
+
+</body>
+</html>
